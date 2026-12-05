@@ -5,6 +5,8 @@ watchdog>=3.0.0
 psutil>=5.9.0
 cryptography>=42.0.0
 darkdetect>=0.8.0
+# v2：配置拆分迁移的跨进程文件锁（Windows 走 LockFileEx，崩溃由系统自动释放）
+portalocker>=2.7.0
 pywin32>=306; sys_platform == 'win32'
 pyshortcuts>=1.9.7; sys_platform == 'darwin'
 pyinstaller>=6.0.0

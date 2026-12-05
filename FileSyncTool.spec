@@ -43,6 +43,11 @@ crypto_imports = [
     'cryptography.hazmat.primitives.serialization',
 ]
 
+# v2: 配置拆分迁移的跨进程文件锁（backend/config_manager.py 延迟导入）
+lock_imports = [
+    'portalocker',
+]
+
 # 数据文件：多语言、帮助文档、图标
 ctk_datas = [
     (str(project_root / 'translations'), 'translations'),
@@ -71,7 +76,7 @@ a = Analysis(
     pathex=[str(project_root)],
     binaries=[],
     datas=ctk_datas,
-    hiddenimports=plyer_notification_imports + plyer_extra_imports + crypto_imports,
+    hiddenimports=plyer_notification_imports + plyer_extra_imports + crypto_imports + lock_imports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
