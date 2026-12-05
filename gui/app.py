@@ -203,6 +203,12 @@ class FileSyncApp(ctk.CTk):
         
         # 任务管理器
         self.task_manager = TaskManager(self.config_manager)
+
+        # v2：若降级期间旧版本改过旧单文件，主循环启动后询问是否重新迁移
+        try:
+            self.after(300, self._check_legacy_config_conflict)
+        except Exception:
+            pass
         
         # 回收站管理器
         self.recycle_manager = RecycleManager(self.config_manager)
@@ -310,6 +316,72 @@ class FileSyncApp(ctk.CTk):
         )
         self.shutdown_cancel_btn.pack(side="left")
         self.shutdown_frame.grid_remove()
+
+    # ===================== v2: 拆分配置的降级冲突处理 =====================
+
+    def _check_legacy_config_conflict(self):
+        """旧单文件被旧版本改过时，询问是否以旧版本为准重新迁移（默认否）。"""
+        if not getattr(self.config_manager, "legacy_config_newer", False):
+            return
+        from tkinter import messagebox
+
+        try:
+            confirmed = messagebox.askyesno(
+                "配置冲突",
+                "检测到旧版本修改过配置（旧单文件的修改时间晚于当前拆分文件）。\n\n"
+                "是否以旧版本为准重新迁移？\n"
+                "选择「否」将保留当前新版本数据。",
+                icon=messagebox.WARNING,
+                default=messagebox.NO,
+            )
+        except Exception:
+            return
+        if not confirmed:
+            return
+
+        # 迁移锁最长等待 10 秒：放后台线程执行，避免冻结主线程
+        self._start_legacy_remigrate()
+
+    def _start_legacy_remigrate(self):
+        """后台线程执行重新迁移（持 migration.lock，可能阻塞至 10 秒）。"""
+        import threading
+
+        def worker():
+            from backend.config_manager import LockTimeoutError
+
+            try:
+                success, message = self.config_manager.remigrate_from_legacy()
+            except LockTimeoutError as exc:
+                success, message = False, str(exc)
+            except Exception as exc:  # noqa: BLE001
+                success, message = False, str(exc)
+            # 后台线程禁止直接调用 Tk / self.after(...)（macOS 会段错误），
+            # 必须经 post_ui 投递到主线程执行
+            self.post_ui(
+                lambda: self._on_legacy_remigrate_finished(success, message)
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_legacy_remigrate_finished(self, success: bool, message: str):
+        """主线程收尾：报错或重建 TaskManager 并提示重启。"""
+        from tkinter import messagebox
+
+        if not success:
+            try:
+                messagebox.showerror("迁移失败", message)
+            except Exception:
+                pass
+            return
+
+        # 任务对象已被整体替换，重建 TaskManager 并提示重启
+        self.task_manager = TaskManager(self.config_manager)
+        try:
+            messagebox.showinfo(
+                "迁移完成", "已按旧版本配置重新迁移，请重启程序以完全生效。"
+            )
+        except Exception:
+            pass
 
     # ===================== v7.6: 后台线程 → 主线程事件泵 =====================
 
@@ -1482,6 +1554,7 @@ class FileSyncApp(ctk.CTk):
     
     def _task_payload(self, task_config: Dict[str, Any]) -> Dict[str, Any]:
         """从确认页配置提取任务字段（create_task / update_task 共用）"""
+        settings = self.config_manager.get_settings()
         return {
             "source": task_config.get("source", ""),
             "target": task_config.get("target", ""),
@@ -1501,6 +1574,13 @@ class FileSyncApp(ctk.CTk):
             "usb_binding": task_config.get("usb_binding") or {},
             # v7.8.0: 任务级隐藏文件同步
             "sync_hidden_files": bool(task_config.get("sync_hidden_files", False)),
+            # v7.8.0: 同步删除开关必须落库，否则 CLI / 后台监听读到的恒为 False
+            "sync_delete_enabled": bool(
+                task_config.get(
+                    "sync_delete_enabled",
+                    settings.get("sync_delete_default", False),
+                )
+            ),
         }
 
     def _resolve_edit_task_id(self, task_config: Dict[str, Any]) -> Optional[str]:
