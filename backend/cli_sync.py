@@ -301,4 +301,6 @@ def run_task_once(
     if watch_mode:
         watch_process.clear_watch_sync_status(config_dir, task_name)
 
-    return len(stats.errors) == 0
+    # v7.8.0 修复：中断（用户取消 / U 盘脱落）时引擎返回 False，但 stats.errors
+    # 可能为空；必须以引擎返回值为主，否则 CLI 会把中断误报为成功（退出码 0）。
+    return bool(sync_success) and len(stats.errors) == 0

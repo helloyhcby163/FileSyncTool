@@ -9,6 +9,7 @@ v7.5 新增：
 - 配置存储路径自定义（默认 %APPDATA%/FileSyncTool/）
 """
 
+import contextlib
 import os
 import copy
 import json
@@ -24,6 +25,10 @@ from .file_utils import delete_dir_contents, rollback_copied_files
 # v7.7.1 安全变更：同步后动作仅允许内置安全动作，禁止任意命令
 POST_SYNC_ACTIONS = ("none", "notify", "shutdown")
 _WARNED_LEGACY_TASKS: Set[str] = set()
+
+# 文件锁超时（秒）：配置写入 5 秒，迁移 10 秒；超时抛 LockTimeoutError
+CONFIG_LOCK_TIMEOUT = 5.0
+MIGRATION_LOCK_TIMEOUT = 10.0
 
 
 def normalize_post_sync_action(value: Any) -> str:
@@ -80,12 +85,34 @@ class ConfigCorruptError(RuntimeError):
     """配置文件损坏且无法从备份恢复时抛出，避免静默重置为空配置。"""
 
 
+class ConfigFileMissingError(RuntimeError):
+    """settings.json / tasks.json 缺失（且一次性迁移阶段已结束）时抛出。
+
+    迁移只在 ConfigManager.__init__ 执行一次；此后的加载绝不重复触发迁移，
+    避免 tasks.json 被误删时反复扫描、卡顿或把旧快照又迁回来。
+    """
+
+
+class LockTimeoutError(RuntimeError):
+    """获取文件锁超时：其他进程正在写入配置或执行迁移。"""
+
+
 class ConfigManager:
     """配置管理器：处理配置文件的读写和版本升级"""
     
-    # 配置文件版本
+    # 配置 schema 版本（与 APP_VERSION 无关，见 AGENTS.md）
     CURRENT_VERSION = "7.7"
+    # v2 拆分存储版本：settings.json + tasks.json
+    CONFIG_VERSION = 2
+    SETTINGS_FILE_NAME = "settings.json"
+    TASKS_FILE_NAME = "tasks.json"
+    # 两类锁文件互不嵌套：config.lock 只保护配置文件写入，migration.lock 只保护迁移
+    LOCK_FILE_NAME = "config.lock"
+    MIGRATION_LOCK_NAME = "migration.lock"
+    # 旧单文件（v1，保留不动作为降级兼容快照）
     CONFIG_FILE_NAME = "sync_config_v7_5.json"
+    # 旧单文件的手工改名别名（部分用户/文档会写成 config.json）
+    LEGACY_ALIAS_FILE_NAME = "config.json"
     OLD_CONFIG_FILE_NAME = "sync_config_v7_3.json"
     BACKUP_SUFFIX = ".bak"
     # 配置路径指针文件（存储在默认目录，指向自定义配置目录）
@@ -148,7 +175,14 @@ class ConfigManager:
             config_dir = str(default_dir)
         
         self.config_dir = Path(config_dir)
+        # v2：config_file 仍指向旧单文件，仅用于迁移读取与降级兼容，不再写入
         self.config_file = self.config_dir / self.CONFIG_FILE_NAME
+        self.settings_file = self.config_dir / self.SETTINGS_FILE_NAME
+        self.tasks_file = self.config_dir / self.TASKS_FILE_NAME
+        # 迁移只在构造阶段执行一次（后续 load_config 不再触发）
+        self._migration_done = False
+        # 旧单文件是否被旧版本改过（降级期间），供 GUI 提示是否重新迁移
+        self.legacy_config_newer = False
         
         # 确保配置目录存在
         self.config_dir.mkdir(parents=True, exist_ok=True)
@@ -156,7 +190,11 @@ class ConfigManager:
         # 从旧位置迁移配置文件（兼容 v7.2/v7.3 打包前的 data/ 目录）
         self._migrate_from_old_location()
         
-        # 加载配置（包含自动升级）
+        # v2：检测 / 一次性迁移到 settings.json + tasks.json
+        self._ensure_split_config()
+        self._migration_done = True
+        
+        # 加载配置（拆分文件）
         self.config = self.load_config()
     
     @staticmethod
@@ -245,10 +283,258 @@ class ConfigManager:
                         return
                     except Exception as e:
                         print(f"迁移旧版配置文件失败: {e}")
-    
+
+    # ===================== v2：拆分存储与一次性迁移 =====================
+
+    def _legacy_config_path(self) -> Optional[Path]:
+        """返回仍存在的旧单文件：优先 sync_config_v7_5.json，其次 config.json，
+        最后回退到目录中最新的 sync_config_v7*.json（兼容只残留 v7_3 等旧文件）。"""
+        for name in (self.CONFIG_FILE_NAME, self.LEGACY_ALIAS_FILE_NAME):
+            path = self.config_dir / name
+            if path.is_file():
+                return path
+        candidates = [
+            path
+            for path in self.config_dir.glob("sync_config_v7*.json")
+            if path.is_file() and not path.name.endswith(".bak")
+        ]
+        if not candidates:
+            return None
+        try:
+            return max(candidates, key=lambda p: p.stat().st_mtime)
+        except OSError:
+            return candidates[0]
+
+    @contextlib.contextmanager
+    def _file_lock(self, name: str, timeout: float, label: str):
+        """portalocker OS 级文件锁；超时/失败统一转成 LockTimeoutError。
+
+        进程被强杀时由操作系统自动释放（Windows LockFileEx / POSIX fcntl），
+        不会留下死锁。
+        """
+        import portalocker
+
+        try:
+            with portalocker.Lock(str(self.config_dir / name), timeout=timeout):
+                yield
+        except portalocker.exceptions.LockException as exc:
+            raise LockTimeoutError(
+                f"等待{label}超时（{timeout:g} 秒），可能有其他进程正在操作配置"
+            ) from exc
+
+    def config_lock(self):
+        """配置写入锁（config.lock，5 秒超时）。"""
+        return self._file_lock(self.LOCK_FILE_NAME, CONFIG_LOCK_TIMEOUT, "配置写入锁")
+
+    def migration_lock(self):
+        """配置迁移锁（migration.lock，10 秒超时，与 config.lock 分离）。"""
+        return self._file_lock(
+            self.MIGRATION_LOCK_NAME, MIGRATION_LOCK_TIMEOUT, "配置迁移锁"
+        )
+
+    def _ensure_split_config(self) -> None:
+        """构造阶段的一次性检测：已拆分则直接加载，否则从旧单文件迁移。"""
+        settings_exists = self.settings_file.exists()
+        tasks_exists = self.tasks_file.exists()
+        if settings_exists and tasks_exists:
+            # 降级期间旧版本可能改过旧单文件 → 记录以便 GUI 提示是否重新迁移
+            self.legacy_config_newer = self._is_legacy_newer()
+            return
+
+        if settings_exists and not tasks_exists:
+            # settings.json 是迁移最后写入的文件：它存在而 tasks 缺失，说明迁移
+            # 早就完成、tasks.json 是被误删的 → 交给 load_config 抛错，绝不重复迁移
+            return
+
+        # 两者都不存在 → 首次运行；仅 tasks.json 存在 → 上次迁移写到一半中断，可安全重试
+        legacy = self._legacy_config_path()
+        if legacy is None:
+            if settings_exists or tasks_exists:
+                return
+            self._initialize_split_config()
+            return
+        self._migrate_v1_to_v2(legacy)
+
+    def _is_legacy_newer(self) -> bool:
+        """旧单文件修改时间是否晚于拆分文件（降级期间被旧版本改过）。"""
+        legacy = self._legacy_config_path()
+        if legacy is None:
+            return False
+        try:
+            legacy_mtime = legacy.stat().st_mtime
+            split_mtime = min(
+                self.settings_file.stat().st_mtime,
+                self.tasks_file.stat().st_mtime,
+            )
+            return legacy_mtime > split_mtime + 1
+        except OSError:
+            return False
+
+    def _initialize_split_config(self) -> None:
+        """首次运行：直接生成默认的 settings.json + tasks.json。"""
+        config = copy.deepcopy(self.DEFAULT_CONFIG)
+        try:
+            from .platform_utils import detect_system_language
+
+            config["settings"]["language"] = detect_system_language()
+        except Exception:  # noqa: BLE001
+            pass
+        # 首次写入同样走配置写锁（此时未持有迁移锁，不存在嵌套）
+        with self.config_lock():
+            self._save_config_unlocked(config)
+
+    def _normalize_tasks_for_storage(self, tasks) -> List[Dict]:
+        """迁移时清洗任务：旧命令字段丢弃 + 可选字段补齐默认值。"""
+        try:
+            from .task_manager import normalize_task_fields
+        except Exception:  # noqa: BLE001
+            normalize_task_fields = None
+        result: List[Dict] = []
+        for task in tasks if isinstance(tasks, list) else []:
+            if not isinstance(task, dict):
+                continue
+            cleaned = sanitize_task_dict(copy.deepcopy(task))
+            if normalize_task_fields is not None:
+                normalize_task_fields(cleaned)
+            result.append(cleaned)
+        return result
+
+    def _migrate_v1_to_v2(self, legacy_path: Path, *, force: bool = False,
+                          backup_existing: bool = False) -> None:
+        """把旧单文件迁移为 settings.json + tasks.json。
+
+        - 只用 migration_lock()，内部调 _save_config_unlocked()，绝不调
+          save_config()/save_settings()，避免 config.lock ⊂ migration.lock 嵌套；
+        - 旧单文件只读，不重命名、不删除（降级兼容快照）；
+        - 写入失败 → 删除本次新生成的文件后抛异常，旧配置不受影响。
+        """
+        pre_settings = self.settings_file.exists()
+        pre_tasks = self.tasks_file.exists()
+        try:
+            with self.migration_lock():
+                if not force and self.settings_file.exists() and self.tasks_file.exists():
+                    return  # 其他入口已完成迁移
+                with open(legacy_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if not isinstance(data, dict):
+                    raise ConfigCorruptError(f"旧配置文件格式错误：{legacy_path}")
+
+                if backup_existing:
+                    for path in (self.settings_file, self.tasks_file):
+                        if path.exists():
+                            try:
+                                shutil.copy2(
+                                    str(path),
+                                    str(path.with_name(path.name + self.BACKUP_SUFFIX)),
+                                )
+                            except OSError:
+                                pass
+
+                settings = data.get("settings")
+                if not isinstance(settings, dict):
+                    settings = {}
+                for key, value in self.DEFAULT_CONFIG["settings"].items():
+                    settings.setdefault(key, copy.deepcopy(value))
+
+                migrated = {
+                    "settings": settings,
+                    "tasks": self._normalize_tasks_for_storage(data.get("tasks")),
+                    "recent_paths": self._as_list(data.get("recent_paths")),
+                    "interrupted_tasks": self._as_list(data.get("interrupted_tasks")),
+                    "deleted_files": self._as_list(data.get("deleted_files")),
+                    "sync_history": self._as_list(data.get("sync_history")),
+                }
+                # 无锁内部实现：失败必须抛出，由下方回滚分支清理本次新文件
+                self._save_config_unlocked(migrated, raise_on_error=True)
+                print(f"✅ 配置已升级为拆分存储（旧文件保留：{legacy_path.name}）")
+        except LockTimeoutError:
+            # 锁超时不是数据问题，原样抛给上层（GUI 弹「请稍后重试」）
+            raise
+        except Exception as e:
+            for path, existed in (
+                (self.tasks_file, pre_tasks),
+                (self.settings_file, pre_settings),
+            ):
+                if not existed:
+                    try:
+                        if path.exists():
+                            path.unlink()
+                    except OSError:
+                        pass
+            raise ConfigCorruptError(
+                f"配置迁移失败，已回滚（旧配置 {legacy_path.name} 未改动）：{e}"
+            ) from e
+
+    def remigrate_from_legacy(self) -> Tuple[bool, str]:
+        """用户确认「以旧版本为准重新迁移」：覆盖拆分文件（先备份现有文件）。"""
+        legacy = self._legacy_config_path()
+        if legacy is None:
+            return (False, "未找到旧配置文件，无法重新迁移")
+        try:
+            self._migrate_v1_to_v2(legacy, force=True, backup_existing=True)
+            self.config = self.load_config()
+            self.legacy_config_newer = False
+            return (True, "")
+        except Exception as e:  # noqa: BLE001
+            return (False, str(e))
+
+    # ===================== v2：配置导出 / 导入 =====================
+
+    def export_config_bundle(self, zip_path: str) -> Tuple[bool, str]:
+        """把 settings.json + tasks.json 打包为 zip，供跨机迁移。"""
+        import zipfile
+
+        try:
+            if not (self.settings_file.exists() and self.tasks_file.exists()):
+                return (False, "配置文件不完整，无法导出")
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.write(self.settings_file, self.SETTINGS_FILE_NAME)
+                zf.write(self.tasks_file, self.TASKS_FILE_NAME)
+            return (True, "")
+        except Exception as e:  # noqa: BLE001
+            return (False, str(e))
+
+    def import_config_bundle(self, zip_path: str) -> Tuple[bool, str]:
+        """导入 zip：校验两份 JSON 后原子覆盖并刷新内存（不做路径穿越解压）。"""
+        import zipfile
+
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                names = set(zf.namelist())
+                if self.SETTINGS_FILE_NAME not in names or self.TASKS_FILE_NAME not in names:
+                    return (False, "压缩包缺少 settings.json 或 tasks.json")
+                settings_payload = json.loads(
+                    zf.read(self.SETTINGS_FILE_NAME).decode("utf-8")
+                )
+                tasks_payload = json.loads(
+                    zf.read(self.TASKS_FILE_NAME).decode("utf-8")
+                )
+            if not isinstance(settings_payload, dict) or not isinstance(tasks_payload, dict):
+                return (False, "配置文件格式错误")
+            if not isinstance(tasks_payload.get("tasks", []), list):
+                return (False, "tasks.json 格式错误")
+            self._atomic_write_json(self.settings_file, settings_payload)
+            self._atomic_write_json(self.tasks_file, tasks_payload)
+            self.config = self.load_config()
+            return (True, "")
+        except Exception as e:  # noqa: BLE001
+            return (False, str(e))
+
+    def reload(self):
+        """
+        从磁盘重新读取 settings.json + tasks.json 并刷新内存对象。
+
+        与 reload_config 不同：读取失败时直接抛异常，供 GUI 在写完配置文件后
+        确认内存已同步（禁止只写文件不刷内存）。
+        """
+        self.config = self.load_config()
+        return self.config
+
     def reload_config(self):
         """
         从磁盘重新加载配置（用于监听子进程感知 GUI/外部对任务的增删改）
+
+        失败时保留旧内存配置，仅打印警告，不打断长期运行的监听进程。
         """
         try:
             self.config = self.load_config()
@@ -257,58 +543,98 @@ class ConfigManager:
 
     def load_config(self) -> Dict[str, Any]:
         """
-        加载配置文件，自动处理版本升级
-        
-        Returns:
-            配置字典
-        """
-        # 检查是否存在当前版本配置文件
-        if self.config_file.exists():
-            config = None
-            try:
-                with open(self.config_file, 'r', encoding='utf-8') as f:
-                    config = json.load(f)
-                if not isinstance(config, dict):
-                    raise ValueError("配置文件顶层结构不是 JSON 对象")
-            except Exception as e:
-                print(f"加载配置文件失败: {e}")
-                # v7.8.0 修复：禁止静默重置为空配置，先尝试从 .bak 备份恢复
-                config = self._recover_config_from_backup()
-                if config is None:
-                    raise ConfigCorruptError(
-                        f"配置文件已损坏且无法从备份恢复：{self.config_file}"
-                    ) from e
+        读取 settings.json + tasks.json 并合并为对外统一的配置字典。
 
-            # 检查版本号
-            if config.get("version") == self.CURRENT_VERSION:
-                return sanitize_config_tasks(config)
-            # 版本不匹配，尝试升级
-            return sanitize_config_tasks(self._upgrade_config(config))
-        
-        # 扫描目录查找所有旧版本配置文件
-        old_files = self._scan_old_config_files()
-        
-        if old_files:
-            # 按版本号排序，选择最新的旧版本文件
-            selected_file = self._select_latest_old_file(old_files)
-            if selected_file:
-                # 提示用户是否升级
-                if self._ask_user_to_upgrade(selected_file):
-                    return sanitize_config_tasks(self._upgrade_from_old_version(selected_file))
-        
-        # 没有任何配置文件，首次运行：检测系统语言并保存初始配置
+        任一拆分文件缺失 → 抛 ConfigFileMissingError（迁移只在 __init__ 执行一次，
+        此处绝不重复迁移）。返回结构仍含 settings / tasks / interrupted_tasks 等
+        既有键，上层代码无需感知文件拆分。
+        """
+        if not (self.settings_file.exists() and self.tasks_file.exists()):
+            missing = [
+                path.name
+                for path in (self.settings_file, self.tasks_file)
+                if not path.exists()
+            ]
+            raise ConfigFileMissingError(
+                "配置文件缺失：" + "、".join(missing) + f"（目录：{self.config_dir}）"
+            )
+
+        settings_payload = self._read_json_file(self.settings_file)
+        tasks_payload = self._read_json_file(self.tasks_file)
+        if settings_payload is None or tasks_payload is None:
+            raise ConfigCorruptError(
+                f"配置文件损坏且无法从备份恢复：{self.settings_file} / {self.tasks_file}"
+            )
+
         config = copy.deepcopy(self.DEFAULT_CONFIG)
+        config["version"] = self.CURRENT_VERSION
+
+        stored_settings = settings_payload.get("settings")
+        if not isinstance(stored_settings, dict):
+            stored_settings = {}
+        # 新增 settings 键靠默认值逐键合并（不触发版本迁移分支）
+        for key, value in self.DEFAULT_CONFIG["settings"].items():
+            stored_settings.setdefault(key, copy.deepcopy(value))
+        config["settings"] = stored_settings
+
+        tasks = tasks_payload.get("tasks")
+        if not isinstance(tasks, list):
+            tasks = []
+        config["tasks"] = [task for task in tasks if isinstance(task, dict)]
+
+        # 非任务元数据随 settings.json 持久化，保证打断任务/历史/最近删除不丢失
+        for key in ("recent_paths", "interrupted_tasks", "deleted_files", "sync_history"):
+            value = settings_payload.get(key)
+            config[key] = value if isinstance(value, list) else []
+
+        return sanitize_config_tasks(config)
+
+    @staticmethod
+    def _as_list(value) -> List:
+        """非列表一律按空列表处理（防止损坏数据写回）。"""
+        return value if isinstance(value, list) else []
+
+    def _read_json_file(self, path: Path) -> Optional[Dict[str, Any]]:
+        """读取 JSON 对象；主文件损坏时尝试 .bak，成功则原子回写主文件。"""
+        for candidate in (path, path.with_name(path.name + self.BACKUP_SUFFIX)):
+            try:
+                with open(candidate, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, ValueError, TypeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            if candidate != path:
+                try:
+                    self._atomic_write_json(path, data)
+                except Exception as e:  # noqa: BLE001
+                    print(f"从备份恢复配置失败: {e}")
+            return data
+        return None
+
+    def _atomic_write_json(self, path: Path, data: Dict[str, Any]) -> None:
+        """临时文件 + os.replace 原子写入；写前把可解析的旧文件备份为 .bak。"""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        backup = path.with_name(path.name + self.BACKUP_SUFFIX)
         try:
-            from .platform_utils import detect_system_language
-            detected_lang = detect_system_language()
-            config["settings"]["language"] = detected_lang
-            print(f"首次运行，检测到系统语言: {detected_lang}")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            if path.exists():
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        if isinstance(json.load(f), dict):
+                            shutil.copy2(str(path), str(backup))
+                except (OSError, ValueError):
+                    pass
+            os.replace(tmp, path)
         except Exception:
-            pass  # 检测失败则使用默认语言
-        
-        # 保存初始配置以便下次启动直接使用
-        self.save_config(config)
-        return config
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            raise
     
     def _recover_config_from_backup(self) -> Optional[Dict[str, Any]]:
         """
@@ -916,39 +1242,86 @@ class ConfigManager:
         return v7_config
     
     def save_config(self, config: Optional[Dict] = None):
+        """写入 settings.json + tasks.json（公开接口：先取 config.lock，5 秒超时）。"""
+        with self.config_lock():
+            self._save_config_unlocked(config)
+
+    def _save_config_unlocked(self, config: Optional[Dict] = None,
+                              *, raise_on_error: bool = False):
         """
-        保存配置文件
-        
+        无锁实现：调用方必须已持有 config.lock（或 migration.lock）。
+
+        - tasks 取传入 config["tasks"]，写前对每个任务做 normalize_task_fields；
+        - settings 与 recent_paths / interrupted_tasks / deleted_files /
+          sync_history 取传入 config，保证上层对 self.config 的修改能真正落盘；
+        - 先写 tasks.json、后写 settings.json（后者作为拆分完整性标志）；
+        - 绝不写旧单文件（保留为迁移前快照，供降级使用）。
+
         Args:
-            config: 要保存的配置字典，默认为当前配置
+            config: 完整配置字典，默认为当前内存配置
+            raise_on_error: 写入失败时是否抛出（迁移路径需要，普通保存在此吞掉）
         """
         if config is None:
             config = self.config
+        if not isinstance(config, dict):
+            config = {}
 
-        # v7.8.0 修复：临时文件 + os.replace 原子替换，避免写入中途崩溃损坏配置；
-        # 替换前把当前合法配置备份为 .bak，供损坏时恢复
-        tmp_file = self.config_file.parent / (self.config_file.name + ".tmp")
-        backup_file = self.config_file.parent / (
-            self.config_file.name + self.BACKUP_SUFFIX
-        )
+        tasks = config.get("tasks")
+        if not isinstance(tasks, list):
+            tasks = []
+        # 延迟导入避免 config_manager <-> task_manager 循环依赖
         try:
-            self.config_file.parent.mkdir(parents=True, exist_ok=True)
-            with open(tmp_file, 'w', encoding='utf-8') as f:
-                json.dump(config, f, indent=2, ensure_ascii=False)
-            # 仅当现有配置文件可正常解析时才刷新备份，防止坏数据覆盖好备份
-            if self._is_config_file_valid():
-                try:
-                    shutil.copy2(self.config_file, backup_file)
-                except OSError as e:
-                    print(f"更新配置备份失败: {e}")
-            os.replace(tmp_file, self.config_file)
-        except Exception as e:
+            from .task_manager import normalize_task_fields
+        except Exception:  # noqa: BLE001
+            normalize_task_fields = None
+        normalized_tasks = []
+        for task in tasks:
+            if not isinstance(task, dict):
+                continue
+            if normalize_task_fields is not None:
+                normalize_task_fields(task)
+            normalized_tasks.append(task)
+        config["tasks"] = normalized_tasks
+
+        settings = config.get("settings")
+        if not isinstance(settings, dict):
+            settings = copy.deepcopy(self.DEFAULT_CONFIG["settings"])
+
+        settings_payload = {
+            "_version": self.CONFIG_VERSION,
+            # 旧版本据此判断「配置已升级」（旧版本代码需自行检测）
+            "min_version": self.CONFIG_VERSION,
+            "settings": settings,
+            "recent_paths": self._as_list(config.get("recent_paths")),
+            "interrupted_tasks": self._as_list(config.get("interrupted_tasks")),
+            "deleted_files": self._as_list(config.get("deleted_files")),
+            "sync_history": self._as_list(config.get("sync_history")),
+        }
+        tasks_payload = {
+            "_version": self.CONFIG_VERSION,
+            "tasks": normalized_tasks,
+        }
+
+        try:
+            # 先 tasks 后 settings：settings.json 存在即代表本次写入完成
+            self._atomic_write_json(self.tasks_file, tasks_payload)
+            self._atomic_write_json(self.settings_file, settings_payload)
+        except Exception as e:  # noqa: BLE001
             print(f"保存配置文件失败: {e}")
-            try:
-                if tmp_file.exists():
-                    tmp_file.unlink()
-            except OSError:
-                pass
+            if raise_on_error:
+                raise
+
+    def save_settings(self, settings: Dict):
+        """公开接口：只更新设置（先取 config.lock，5 秒超时）。"""
+        with self.config_lock():
+            self._save_settings_unlocked(settings)
+
+    def _save_settings_unlocked(self, settings: Dict):
+        """无锁实现：调用方必须已持有 config.lock；任务列表保持不变。"""
+        if not isinstance(settings, dict):
+            settings = {}
+        self.config["settings"] = settings
+        self._save_config_unlocked(self.config)
     
     def _generate_uuid(self) -> str:
         """
@@ -990,9 +1363,8 @@ class ConfigManager:
         return settings
     
     def update_settings(self, settings: Dict):
-        """更新设置"""
-        self.config["settings"] = settings
-        self.save_config()
+        """更新设置（兼容旧接口，内部走 save_settings，只写 settings.json）"""
+        self.save_settings(settings)
     
     def get_recent_paths(self) -> List[str]:
         """获取最近使用的路径"""
@@ -1084,16 +1456,21 @@ class ConfigManager:
     
     def reset_to_default(self):
         """
-        仅把 settings 中的配置项恢复为默认值。
+        仅把 settings 中的配置项恢复为默认值（只写 settings.json）。
 
         红线：绝不覆盖或清空用户的 tasks / interrupted_tasks /
         deleted_files / sync_history / recent_paths 等业务数据。
+        写完必须 reload()，确保内存与磁盘一致（禁止只写文件不刷内存）。
         """
         self.config["version"] = self.CURRENT_VERSION
         self.config["settings"] = copy.deepcopy(
             self.DEFAULT_CONFIG.get("settings", {})
         )
         self.save_config()
+        try:
+            self.config = self.load_config()
+        except Exception as e:  # noqa: BLE001
+            print(f"恢复默认设置后重新加载失败: {e}")
     
     def get_theme(self) -> str:
         """获取主题设置"""
@@ -1201,6 +1578,9 @@ class ConfigManager:
         # 切换内部路径变量
         self.config_dir = new_dir_path
         self.config_file = new_dir_path / self.CONFIG_FILE_NAME
+        # v2：拆分文件路径必须同步切换，否则后续读写仍指向旧目录
+        self.settings_file = new_dir_path / self.SETTINGS_FILE_NAME
+        self.tasks_file = new_dir_path / self.TASKS_FILE_NAME
 
         print(f"✅ 配置目录已迁移到: {self.config_dir}")
         return (True, "")
@@ -1281,6 +1661,9 @@ class ConfigManager:
         # 切换内部路径变量
         self.config_dir = default_dir
         self.config_file = default_dir / self.CONFIG_FILE_NAME
+        # v2：拆分文件路径必须同步切换
+        self.settings_file = default_dir / self.SETTINGS_FILE_NAME
+        self.tasks_file = default_dir / self.TASKS_FILE_NAME
 
         print(f"✅ 配置目录已恢复为默认: {self.config_dir}")
         return (True, "")

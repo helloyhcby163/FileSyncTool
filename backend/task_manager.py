@@ -20,6 +20,23 @@ from .config_manager import (
     sanitize_task_dict,
 )
 
+# v7.8.0：任务可选字段的默认值登记表。
+# 新增可选字段必须在此登记，旧配置加载时由 normalize_task_fields() 统一补齐，
+# 禁止在各处 .get() 调用点各自补默认值。
+TASK_OPTIONAL_DEFAULTS = {
+    # 同步删除开关（是否把目标/源目录中多出的文件移入最近删除）
+    "sync_delete_enabled": False,
+}
+
+
+def normalize_task_fields(task: Dict) -> Dict:
+    """补齐旧配置缺失的可选任务字段（只补不覆盖，已显式存储的值保持不变）。"""
+    if not isinstance(task, dict):
+        return task
+    for key, default in TASK_OPTIONAL_DEFAULTS.items():
+        task.setdefault(key, default)
+    return task
+
 
 class TaskManager:
     """任务管理器：处理任务的各种操作"""
@@ -34,6 +51,10 @@ class TaskManager:
         self.config_manager = config_manager
         # 运行中的任务状态（内存存储）
         self.running_tasks: Dict[str, Dict] = {}
+        # v7.8.0：配置加载完成后立即对全部已存任务做一次字段兜底，
+        # 保证下游 .get()/SyncEngine(...) 拿到补齐后的值（旧配置缺字段不崩、不丢默认）。
+        for task in self.config_manager.get_tasks():
+            normalize_task_fields(task)
     
     def create_task(self, name: str, source: str, target: str,
                    mode: str = "fast", sync_direction: str = "both",
@@ -46,7 +67,8 @@ class TaskManager:
                    post_sync_action: str = "none",
                    usb_auto_sync: bool = False,
                    usb_binding: Optional[Dict] = None,
-                   sync_hidden_files: bool = False) -> Dict:
+                   sync_hidden_files: bool = False,
+                   sync_delete_enabled: bool = False) -> Dict:
         """
         创建新任务
 
@@ -86,6 +108,8 @@ class TaskManager:
             "post_sync_action": normalize_post_sync_action(post_sync_action),
             # v7.8.0: 是否同步隐藏文件（默认 False）
             "sync_hidden_files": bool(sync_hidden_files),
+            # v7.8.0: 同步删除开关（落库，供 CLI / 后台监听读取）
+            "sync_delete_enabled": bool(sync_delete_enabled),
             # v7.7: 插入指定 U 盘时自动同步
             "usb_auto_sync": bool(usb_auto_sync),
             "usb_binding": dict(usb_binding or {}),
@@ -99,21 +123,26 @@ class TaskManager:
         tasks = self.config_manager.get_tasks()
         tasks.append(task)
         self.config_manager.config["tasks"] = tasks
-        self.config_manager.save_config()
+        # 传完整配置（settings + tasks），由 save_config 内部负责合并与落盘
+        self.config_manager.save_config(self.config_manager.config)
         
         return task
     
     def get_all_tasks(self) -> List[Dict]:
         """获取所有任务"""
-        return self.config_manager.get_tasks()
+        tasks = self.config_manager.get_tasks()
+        # 兜底：reload_config() 会用磁盘内容整体替换任务对象，这里再统一补齐一次
+        for task in tasks:
+            normalize_task_fields(task)
+        return tasks
     
     def get_task_by_id(self, task_id: str) -> Optional[Dict]:
         """根据 ID 获取任务"""
-        return self.config_manager.get_task_by_id(task_id)
+        return normalize_task_fields(self.config_manager.get_task_by_id(task_id))
     
     def get_task_by_name(self, task_name: str) -> Optional[Dict]:
         """根据名称获取任务"""
-        return self.config_manager.get_task_by_name(task_name)
+        return normalize_task_fields(self.config_manager.get_task_by_name(task_name))
     
     def update_task(self, task_id: str, updates: Dict) -> Optional[Dict]:
         """
@@ -151,7 +180,8 @@ class TaskManager:
                 # 保存
                 tasks[i] = task
                 self.config_manager.config["tasks"] = tasks
-                self.config_manager.save_config()
+                # 传完整配置（settings + tasks），由 save_config 内部负责合并与落盘
+                self.config_manager.save_config(self.config_manager.config)
                 
                 return task
         
@@ -174,7 +204,8 @@ class TaskManager:
         
         if len(tasks) < original_count:
             self.config_manager.config["tasks"] = tasks
-            self.config_manager.save_config()
+            # 传完整配置（settings + tasks），由 save_config 内部负责合并与落盘
+            self.config_manager.save_config(self.config_manager.config)
             return True
         
         return False
@@ -197,7 +228,8 @@ class TaskManager:
         
         if deleted_count > 0:
             self.config_manager.config["tasks"] = tasks
-            self.config_manager.save_config()
+            # 传完整配置（settings + tasks），由 save_config 内部负责合并与落盘
+            self.config_manager.save_config(self.config_manager.config)
         
         return deleted_count
     
@@ -228,7 +260,8 @@ class TaskManager:
         tasks = self.config_manager.get_tasks()
         tasks.append(new_task)
         self.config_manager.config["tasks"] = tasks
-        self.config_manager.save_config()
+        # 传完整配置（settings + tasks），由 save_config 内部负责合并与落盘
+        self.config_manager.save_config(self.config_manager.config)
         
         return new_task
     
@@ -548,6 +581,8 @@ class TaskManager:
                 new_task.pop("last_snapshot", None)
                 # v7.7.1: 丢弃旧版任意命令字段，归一化同步后动作
                 sanitize_task_dict(new_task)
+                # v7.8.0：导入的旧任务同样补齐可选字段（只补不覆盖）
+                normalize_task_fields(new_task)
                 
                 # v7.8.0 修复：导入通道同样执行高危路径审查，命中即阻断该任务
                 blocked_reason = ""
@@ -588,7 +623,8 @@ class TaskManager:
             
             # 保存到配置
             self.config_manager.config["tasks"] = existing_tasks
-            self.config_manager.save_config()
+            # 传完整配置（settings + tasks），由 save_config 内部负责合并与落盘
+            self.config_manager.save_config(self.config_manager.config)
             
             message = f"成功导入 {imported_count} 个任务"
             if blocked_tasks:
