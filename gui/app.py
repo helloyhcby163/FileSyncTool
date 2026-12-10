@@ -1143,6 +1143,14 @@ class FileSyncApp(ctk.CTk):
     
     def _on_closing(self):
         """窗口关闭事件处理"""
+        # 回滚流水线：关闭主窗口时置位取消标志，让 worker 在检查点自然退出
+        rollback_cancel = getattr(self, "_rollback_cancel_event", None)
+        if rollback_cancel is not None:
+            try:
+                rollback_cancel.set()
+            except Exception:  # noqa: BLE001
+                pass
+
         # 检查是否有正在运行的任务
         if self.task_manager.get_running_tasks():
             self.handle_force_close("WM_CLOSE")

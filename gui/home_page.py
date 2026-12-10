@@ -748,11 +748,20 @@ class HomePage(ctk.CTkFrame):
                 pass
 
     def _start_rollback(self, record: Dict[str, Any]):
-        """后台执行「安全快照 + 回滚」全链路，主线程只负责展示状态与结果"""
+        """回滚总入口：先取目标目录锁，再进入四阶段流水线（后台执行）。"""
+        import queue
         import threading
+
+        from core.target_dir_lock import TargetDirLock
+        from gui.rollback_progress import RollbackProgressWindow
+        from gui.rollback_worker import RollbackWorker
 
         transaction_id = str(record.get("transaction_id", "") or "")
         config_dir = self.app.config_manager.get_config_dir()
+        task_name = str(
+            record.get("task_name")
+            or self.app.get_text("home_recent_undo_btn", "撤销同步")
+        )
 
         if not transaction_id:
             from tkinter import messagebox
@@ -763,204 +772,180 @@ class HomePage(ctk.CTkFrame):
             )
             return
 
-        self._pending_rollback = {
-            "transaction_id": transaction_id,
-            "config_dir": config_dir,
-            "snapshot": None,
-        }
-        self._set_rollback_loading(True, "正在创建安全快照…")
-
-        def worker():
-            # 第一步：创建回滚前安全快照（长时间 I/O，必须在后台线程）
-            try:
-                from backend.transaction_backup import snapshot_before_rollback
-                snapshot = snapshot_before_rollback(config_dir, transaction_id)
-            except Exception as exc:  # noqa: BLE001
-                snapshot = {"success": False, "message": str(exc)}
-
-            if not snapshot.get("success"):
-                self.app.post_ui(lambda s=snapshot: self._on_rollback_blocked(s))
-                return
-
-            self._pending_rollback["snapshot"] = snapshot
-            self.app.post_ui(lambda: self._set_rollback_loading(True, "正在回滚…"))
-
-            # 第二步：快照成功后，带基线执行回滚（默认 strict 策略）
-            try:
-                from backend.transaction_backup import rollback_transaction
-                result = rollback_transaction(
-                    config_dir,
-                    transaction_id,
-                    dirty_policy="strict",
-                    baseline_transaction_id=snapshot.get("transaction_id"),
-                )
-            except Exception as exc:  # noqa: BLE001
-                result = {
-                    "success": False,
-                    "restored": 0,
-                    "removed": 0,
-                    "failed": 1,
-                    "skipped": 0,
-                    "dirty": [],
-                    "policy": "strict",
-                    "message": str(exc),
-                }
-            self.app.post_ui(lambda r=result: self._on_rollback_finished(r))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_rollback_blocked(self, snapshot: Dict[str, Any]):
-        """安全快照失败：中止回滚，恢复按钮并提示原因"""
-        from tkinter import messagebox
-
-        self._set_rollback_loading(False)
-        messagebox.showerror(
-            "无法回滚",
-            snapshot.get("message")
-            or "创建安全快照失败，已中止回滚，您的文件没有被修改。",
-            parent=self.app,
-        )
-        self._load_recent_tasks()
-
-    def _on_rollback_finished(self, result: Dict[str, Any]):
-        """回滚结束（主线程）：脏文件三档策略分支与结果提示"""
-        from tkinter import messagebox
-
-        dirty = [str(path) for path in (result.get("dirty") or [])]
-        policy = str(result.get("policy", "strict"))
-
-        # strict 因检测到脏文件而中止：让用户选择 force / skip_dirty / 取消
-        if not result.get("success") and dirty and policy == "strict":
-            self._set_rollback_loading(False)
-            choice = self._ask_dirty_policy(dirty)
-            if choice:
-                self._retry_rollback_with_policy(choice)
-                return
-            messagebox.showinfo(
-                self.app.get_text("home_recent_rollback_title", "回滚结果"),
-                "已取消回滚，您的文件没有被修改。",
+        # 步骤 1：目标目录锁（早失败：不阻塞、不重试、不进入预扫描）
+        target_dir = self._resolve_rollback_target_dir(config_dir, transaction_id)
+        lock = TargetDirLock(target_dir)
+        if not lock.try_acquire():
+            from tkinter import messagebox
+            messagebox.showerror(
+                "无法回滚",
+                "目标目录正在被其他操作使用，请稍后再试。",
                 parent=self.app,
             )
-            self._load_recent_tasks()
             return
-
-        self._set_rollback_loading(False)
-        restored = int(result.get("restored", 0) or 0)
-        removed = int(result.get("removed", 0) or 0)
-        skipped = int(result.get("skipped", 0) or 0)
-
-        text = str(result.get("message") or "")
-        if not text:
-            if result.get("success"):
-                text = f"已回滚：恢复 {restored} 个文件，删除 {removed} 个新建文件"
-                if skipped:
-                    text += f"，跳过 {skipped} 个被手动修改的文件"
-            else:
-                text = "回滚未完成，请稍后重试。"
-        messagebox.showinfo(
-            self.app.get_text("home_recent_rollback_title", "回滚结果"),
-            text,
-            parent=self.app,
-        )
-        self._load_recent_tasks()
-
-    def _ask_dirty_policy(self, dirty: List[str]) -> Optional[str]:
-        """脏文件处理方式选择：强制覆盖 / 跳过这些文件 / 取消"""
-        dialog = ctk.CTkToplevel(self.app)
-        dialog.title("文件已被修改")
-        dialog.geometry("560x380")
-        dialog.transient(self.app)
-        result: Dict[str, Any] = {"policy": None}
-
-        ctk.CTkLabel(
-            dialog,
-            text="以下文件在安全快照之后被修改过：",
-            font=get_font(size=13, weight="bold"),
-            anchor="w",
-        ).pack(fill="x", padx=20, pady=(16, 6))
-
-        box = ctk.CTkTextbox(dialog, height=150, font=get_font(size=12))
-        box.pack(fill="both", expand=True, padx=20, pady=(0, 10))
-        box.insert("1.0", "\n".join(dirty))
-        box.configure(state="disabled")
-
-        ctk.CTkLabel(
-            dialog,
-            text="直接回滚会丢失这些修改，请选择处理方式：",
-            font=get_font(size=12),
-            anchor="w",
-        ).pack(fill="x", padx=20, pady=(0, 10))
-
-        def choose(value):
-            result["policy"] = value
-            dialog.destroy()
-
-        buttons = ctk.CTkFrame(dialog, fg_color="transparent")
-        buttons.pack(pady=(0, 16))
-        ctk.CTkButton(
-            buttons, text="强制覆盖（丢失修改）", width=150,
-            command=lambda: choose("force"),
-        ).pack(side="left", padx=6)
-        ctk.CTkButton(
-            buttons, text="跳过这些文件", width=120,
-            command=lambda: choose("skip_dirty"),
-        ).pack(side="left", padx=6)
-        ctk.CTkButton(
-            buttons, text="取消", width=90,
-            fg_color="transparent",
-            text_color=("black", "white"),
-            hover_color=("gray85", "gray25"),
-            border_width=1,
-            border_color=("gray60", "gray40"),
-            command=lambda: choose(None),
-        ).pack(side="left", padx=6)
 
         try:
-            dialog.grab_set()
-        except Exception:
-            pass
-        self.app.wait_window(dialog)
-        return result["policy"]
+            event_queue = queue.Queue()
+            cancel_event = threading.Event()
+            worker = RollbackWorker(
+                config_dir, transaction_id, event_queue, cancel_event
+            )
+            window = RollbackProgressWindow(
+                self.app, task_name, worker, on_result=self._on_rollback_result
+            )
+            self.app._rollback_cancel_event = cancel_event
+            self._rollback_context = {
+                "transaction_id": transaction_id,
+                "config_dir": config_dir,
+                "lock": lock,
+                "worker": worker,
+                "queue": event_queue,
+                "cancel_event": cancel_event,
+                "window": window,
+                "polling": True,
+            }
+            self._set_rollback_loading(True, "正在准备…")
+            # 步骤 2：快照 + 预扫描都在 worker 内完成
+            worker.start_prepare()
+            self.app.after(100, self._poll_rollback)
+        except Exception:  # noqa: BLE001
+            lock.release()
+            self._rollback_context = None
+            self._set_rollback_loading(False)
+            raise
 
-    def _retry_rollback_with_policy(self, policy: str):
-        """按用户选择的策略，在后台线程重新执行回滚"""
-        import threading
+    def _resolve_rollback_target_dir(self, config_dir, transaction_id: str) -> str:
+        """本次回滚涉及的目标目录（事务清单路径的公共根）。"""
+        import os
+        from pathlib import Path
 
-        ctx = getattr(self, "_pending_rollback", None) or {}
-        transaction_id = str(ctx.get("transaction_id", ""))
-        config_dir = ctx.get("config_dir")
-        snapshot = ctx.get("snapshot") or {}
-        if not transaction_id or not config_dir:
+        from backend.transaction_backup import load_transaction
+
+        manifest = load_transaction(config_dir, transaction_id) or {}
+        paths = [
+            str(item.get("original_path"))
+            for item in manifest.get("entries", [])
+            if isinstance(item, dict) and item.get("original_path")
+        ]
+        if paths:
+            try:
+                return os.path.commonpath(paths)
+            except ValueError:
+                pass
+        return str(Path(config_dir).resolve())
+
+    def _poll_rollback(self):
+        """主线程轮询 worker 消息（after 定时，不阻塞 UI）。"""
+        import queue
+
+        ctx = getattr(self, "_rollback_context", None)
+        if not ctx:
+            return
+        while True:
+            try:
+                message = ctx["queue"].get_nowait()
+            except queue.Empty:
+                break
+            try:
+                self._handle_rollback_message(message)
+            except Exception as exc:  # noqa: BLE001
+                self._finish_rollback("error", {"message": str(exc)})
+                return
+            ctx = getattr(self, "_rollback_context", None)
+            if not ctx:
+                return
+        if ctx.get("polling"):
+            self.app.after(100, self._poll_rollback)
+
+    def _handle_rollback_message(self, message: Dict[str, Any]):
+        ctx = getattr(self, "_rollback_context", None)
+        if not ctx:
+            return
+        msg_type = str(message.get("type", ""))
+        if msg_type in ("stage", "indeterminate"):
+            ctx["window"].offer_event(message)
+            return
+        if msg_type == "dirty_ready":
+            self._handle_dirty_ready(list(message.get("files") or []))
+            return
+        if msg_type == "complete":
+            stats = message.get("stats") or {}
+            kind = "conflict" if stats.get("conflicts") else "success"
+            self._finish_rollback(kind, stats)
+        elif msg_type == "cancelled":
+            self._finish_rollback("cancelled", message.get("stats") or {})
+        elif msg_type == "failed":
+            self._finish_rollback("error", {"message": message.get("message")})
+
+    def _handle_dirty_ready(self, files: List[Dict[str, Any]]):
+        """阶段②同步点：无脏文件直接恢复；有脏文件则弹决策对话框。"""
+        from gui.dirty_files_dialog import DirtyFilesDialog
+
+        ctx = getattr(self, "_rollback_context", None)
+        if not ctx:
+            return
+        if not files:
+            self._start_restore(ctx, {})
             return
 
-        self._set_rollback_loading(
-            True,
-            "正在强制覆盖回滚…" if policy == "force" else "正在跳过已修改文件回滚…",
-        )
+        dialog = DirtyFilesDialog(self.app, files)
+        result = dialog.result or {}
+        if result.get("action") == "cancel":
+            self._finish_rollback(
+                "cancelled", {"restored": 0, "skipped": 0, "cancelled": True}
+            )
+            return
+        # 任务四返回后先检查取消标志，再执行恢复
+        if ctx["cancel_event"].is_set():
+            self._finish_rollback(
+                "cancelled", {"restored": 0, "skipped": 0, "cancelled": True}
+            )
+            return
+        policies: Dict[str, str] = {}
+        for path, value in (result.get("selection") or {}).items():
+            policies[str(path)] = "force" if value == "force_rollback" else "skip"
+        self._start_restore(ctx, policies)
 
-        def worker():
+    def _start_restore(self, ctx: Dict[str, Any], policies: Dict[str, str]):
+        if ctx["cancel_event"].is_set():
+            self._finish_rollback(
+                "cancelled", {"restored": 0, "skipped": 0, "cancelled": True}
+            )
+            return
+        ctx["worker"].start_execute(policies)
+
+    def _finish_rollback(self, kind: str, stats: Dict[str, Any]):
+        """统一收口：终止轮询、通知终态；finally 中释放目标目录锁。"""
+        ctx = getattr(self, "_rollback_context", None)
+        if not ctx:
+            return
+        ctx["polling"] = False
+        self._rollback_context = None
+        try:
+            self._set_rollback_loading(False)
             try:
-                from backend.transaction_backup import rollback_transaction
-                result = rollback_transaction(
-                    config_dir,
-                    transaction_id,
-                    dirty_policy=policy,
-                    baseline_transaction_id=snapshot.get("transaction_id"),
-                )
-            except Exception as exc:  # noqa: BLE001
-                result = {
-                    "success": False,
-                    "restored": 0,
-                    "removed": 0,
-                    "failed": 1,
-                    "skipped": 0,
-                    "dirty": [],
-                    "policy": policy,
-                    "message": str(exc),
-                }
-            self.app.post_ui(lambda r=result: self._on_rollback_finished(r))
+                if getattr(self.app, "_rollback_cancel_event", None) is ctx["cancel_event"]:
+                    self.app._rollback_cancel_event = None
+            except Exception:  # noqa: BLE001
+                pass
+            window = ctx.get("window")
+            if window is not None:
+                try:
+                    window.finish(kind, stats)
+                except Exception:  # noqa: BLE001
+                    self._on_rollback_result(kind, stats)
+        finally:
+            # 无论正常完成、取消还是异常，锁都在这里释放
+            lock = ctx.get("lock")
+            if lock is not None:
+                try:
+                    lock.release()
+                except Exception:  # noqa: BLE001
+                    pass
 
-        threading.Thread(target=worker, daemon=True).start()
+    def _on_rollback_result(self, kind: str, stats: Dict[str, Any]):
+        self._set_rollback_loading(False)
+        self._load_recent_tasks()
 
     def _create_tips_panel(self):
         """创建「你知道吗」轮播面板：5 张卡片依次显示，每张都可点击跳转"""
